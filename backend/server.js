@@ -245,9 +245,15 @@ app.post("/api/sessions", async (req, res) => {
   try {
     const { rows } = await pool.query(
       `INSERT INTO tutoring_session (mapping_id, session_date, session_time, topic_covered, status)
-       VALUES ($1, $2, $3 || null, $4 || null, COALESCE($5, 'Scheduled'))
+       VALUES ($1, $2, $3, $4, COALESCE($5, 'Scheduled'))
        RETURNING *`,
-      [mapping_id, session_date, session_time || null, topic_covered || null, status || "Scheduled"]
+      [
+        Number(mapping_id),
+        session_date,
+        session_time || null,
+        topic_covered || null,
+        status || "Scheduled",
+      ]
     );
     res.status(201).json(rows[0]);
   } catch (err) {
@@ -299,33 +305,100 @@ app.get("/api/faculty/:facultyId/courses", async (req, res) => {
   }
 });
 
-// 7. Faculty: Upload CSV Marks -> Generate 'Draft' Random Mappings (No Marks Table)
+// 7. Faculty: Upload CSV or Excel Marks -> Generate 'Draft' Random Mappings (No Marks Table)
 app.post("/api/mappings/generate", csvUpload.single("marksFile"), async (req, res) => {
   const { offering_id, round_name, tutor_cutoff, tutee_cutoff } = req.body;
-  if (!req.file || !offering_id || !round_name || tutor_cutoff === undefined || tutee_cutoff === undefined) {
+  const tutorMin = Number(tutor_cutoff);
+  const tuteeMax = Number(tutee_cutoff);
+
+  if (
+    !req.file ||
+    !offering_id ||
+    !round_name ||
+    Number.isNaN(tutorMin) ||
+    Number.isNaN(tuteeMax)
+  ) {
     return res.status(400).json({
       error: "marksFile, offering_id, round_name, tutor_cutoff, and tutee_cutoff are required",
     });
   }
 
   try {
-    const records = parse(req.file.buffer.toString("utf-8"), {
-      columns: true,
-      skip_empty_lines: true,
-      trim: true,
-    });
+    const fileName = (req.file.originalname || "").toLowerCase();
+    const isExcel = fileName.endsWith(".xlsx") || fileName.endsWith(".xls");
+
+    let records = [];
+
+    if (isExcel) {
+      const workbook = XLSX.read(req.file.buffer, { type: "buffer" });
+      const firstSheetName = workbook.SheetNames[0];
+      const worksheet = workbook.Sheets[firstSheetName];
+      records = XLSX.utils.sheet_to_json(worksheet, { defval: "" });
+    } else {
+      // Strip UTF-8 BOM and unwrap full-line quotes like "USN,Marks"
+      const csvText = req.file.buffer
+        .toString("utf-8")
+        .replace(/^\uFEFF/, "")
+        .split(/\r?\n/)
+        .map((line) => {
+          const trimmed = line.trim();
+          if (trimmed.startsWith('"') && trimmed.endsWith('"') && trimmed.length >= 2) {
+            return trimmed.slice(1, -1).replace(/""/g, '"');
+          }
+          return line;
+        })
+        .join("\n");
+
+      records = parse(csvText, {
+        columns: true,
+        skip_empty_lines: true,
+        trim: true,
+      });
+    }
+
+    const normalizedRows = [];
+    for (const row of records) {
+      const cleanRow = {};
+      for (const [k, v] of Object.entries(row)) {
+        cleanRow[String(k).trim().toLowerCase()] = String(v ?? "").trim();
+      }
+      const usn = (cleanRow.usn || "").toUpperCase();
+      const marks = Number(cleanRow.marks ?? cleanRow.score);
+      if (usn && !Number.isNaN(marks)) {
+        normalizedRows.push({ usn, marks });
+      }
+    }
+
+    if (normalizedRows.length === 0) {
+      return res.status(400).json({
+        error: "No valid USN and Marks rows found. Make sure columns are USN and Marks.",
+      });
+    }
+
+    const offeringRes = await pool.query(
+      "SELECT sem, section FROM course_offering WHERE offering_id = $1",
+      [Number(offering_id)]
+    );
+    if (offeringRes.rows.length === 0) {
+      return res.status(404).json({ error: "Course offering not found" });
+    }
+    const { sem, section } = offeringRes.rows[0];
+
+    const validStudentsRes = await pool.query(
+      "SELECT usn FROM student WHERE sem = $1 AND section = $2",
+      [sem, section]
+    );
+    const validUsnSet = new Set(validStudentsRes.rows.map((s) => s.usn.toUpperCase()));
 
     const tutors = [];
     const tutees = [];
 
-    for (const row of records) {
-      const usn = (row.USN || row.usn || "").toUpperCase();
-      const marks = Number(row.Marks ?? row.marks);
-      if (!usn || Number.isNaN(marks)) continue;
+    for (const { usn, marks } of normalizedRows) {
+      if (!validUsnSet.has(usn)) continue;
 
-      if (marks >= Number(tutor_cutoff)) {
+      if (marks >= tutorMin) {
         tutors.push(usn);
-      } else if (marks < Number(tutee_cutoff)) {
+      } else if (marks < tuteeMax) {
         tutees.push(usn);
       }
     }
@@ -334,14 +407,19 @@ app.post("/api/mappings/generate", csvUpload.single("marksFile"), async (req, re
     const shuffledTutees = shuffle(tutees);
 
     if (shuffledTutors.length === 0 || shuffledTutees.length === 0) {
-      return res.status(400).json({ error: "Insufficient tutors or tutees based on cutoffs" });
+      return res.status(400).json({
+        error: `Insufficient tutors or tutees in Sem ${sem} Sec ${section} (${shuffledTutors.length} tutor(s) >= ${tutorMin}, ${shuffledTutees.length} tutee(s) < ${tuteeMax})`,
+      });
     }
 
     const inserted = [];
-    for (let i = 0; i < shuffledTutors.length; i++) {
-      const tutorUsn = shuffledTutors[i];
-      const tuteeUsn = shuffledTutees[i % shuffledTutees.length];
-      if (tutorUsn === tuteeUsn) continue;
+    const seenPairs = new Set();
+
+    const addPair = async (tutorUsn, tuteeUsn) => {
+      if (tutorUsn === tuteeUsn) return;
+      const key = `${tutorUsn}->${tuteeUsn}`;
+      if (seenPairs.has(key)) return;
+      seenPairs.add(key);
 
       const { rows } = await pool.query(
         `INSERT INTO tutor_tutee_mapping (offering_id, round_name, tutor_usn, tutee_usn, status)
@@ -349,22 +427,16 @@ app.post("/api/mappings/generate", csvUpload.single("marksFile"), async (req, re
          RETURNING *`,
         [Number(offering_id), round_name.trim(), tutorUsn, tuteeUsn]
       );
-      inserted.push(rows[0]);
+      if (rows[0]) inserted.push(rows[0]);
+    };
+
+    for (let i = 0; i < shuffledTutors.length; i++) {
+      await addPair(shuffledTutors[i], shuffledTutees[i % shuffledTutees.length]);
     }
 
     if (shuffledTutees.length > shuffledTutors.length) {
       for (let i = shuffledTutors.length; i < shuffledTutees.length; i++) {
-        const tutorUsn = shuffledTutors[i % shuffledTutors.length];
-        const tuteeUsn = shuffledTutees[i];
-        if (tutorUsn === tuteeUsn) continue;
-
-        const { rows } = await pool.query(
-          `INSERT INTO tutor_tutee_mapping (offering_id, round_name, tutor_usn, tutee_usn, status)
-           VALUES ($1, $2, $3, $4, 'Draft')
-           RETURNING *`,
-          [Number(offering_id), round_name.trim(), tutorUsn, tuteeUsn]
-        );
-        inserted.push(rows[0]);
+        await addPair(shuffledTutors[i % shuffledTutors.length], shuffledTutees[i]);
       }
     }
 
@@ -374,7 +446,7 @@ app.post("/api/mappings/generate", csvUpload.single("marksFile"), async (req, re
     });
   } catch (err) {
     console.error("Generate mapping error:", err);
-    res.status(500).json({ error: "Failed to generate mappings from CSV" });
+    res.status(500).json({ error: "Failed to generate mappings from marks file" });
   }
 });
 
