@@ -3,6 +3,7 @@ import { BrowserRouter, Routes, Route, Navigate } from "react-router-dom";
 import Login from "./pages/Login";
 import StudentDashboard from "./pages/StudentDashboard";
 import FacultyDashboard from "./pages/FacultyDashboard";
+import InchargeDashboard from "./pages/InchargeDashboard";
 
 export default function App() {
   const [role, setRole] = useState(() => localStorage.getItem("authRole"));
@@ -46,7 +47,7 @@ export default function App() {
         />
         <Route
           path="/incharge"
-          element={role === "incharge" && user ? <div>Dept In-Charge Dashboard for {user.name}</div> : <Navigate to="/" />}
+          element={role === "incharge" && user ? <InchargeDashboard user={user} /> : <Navigate to="/" />}
         />
       </Routes>
     </BrowserRouter>

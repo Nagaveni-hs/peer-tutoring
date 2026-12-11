@@ -4,6 +4,7 @@ import dotenv from "dotenv";
 import pg from "pg";
 import multer from "multer";
 import { parse } from "csv-parse/sync";
+import XLSX from "xlsx";
 import fs from "fs";
 import path from "path";
 
@@ -14,7 +15,7 @@ const app = express();
 app.use(cors());
 app.use(express.json());
 
-// Serve uploaded session photos publicly so frontend/faculty can view them
+// Serve uploaded session photos publicly so frontend/faculty/in-charge can view them
 const sessionUploadsDir = path.resolve("uploads/sessions");
 fs.mkdirSync(sessionUploadsDir, { recursive: true });
 app.use("/uploads/sessions", express.static(sessionUploadsDir));
@@ -23,7 +24,7 @@ const pool = new Pool({
   connectionString: process.env.DATABASE_URL,
 });
 
-// Memory upload for marks CSV file (no permanent marks table)
+// Memory upload for marks CSV or Excel files (no permanent marks table)
 const csvUpload = multer({ storage: multer.memoryStorage() });
 
 // Disk upload for session proof photos
@@ -72,7 +73,7 @@ app.get("/api/health", async (_req, res) => {
   }
 });
 
-// 2. Simple Role Lookup / Login Check (Student vs Faculty vs Dept In-Charge)
+// 2. Role Lookup / Login Check (Student vs Faculty vs Dept In-Charge)
 app.post("/api/auth/login", async (req, res) => {
   const { identifier, password } = req.body;
   if (!identifier || !password) {
@@ -412,6 +413,13 @@ app.post("/api/mappings/generate", csvUpload.single("marksFile"), async (req, re
       });
     }
 
+    // Clear previous unfinalized 'Draft' rows for this offering and round before regenerating
+    await pool.query(
+      `DELETE FROM tutor_tutee_mapping
+       WHERE offering_id = $1 AND round_name = $2 AND status = 'Draft'`,
+      [Number(offering_id), round_name.trim()]
+    );
+
     const inserted = [];
     const seenPairs = new Set();
 
@@ -658,4 +666,27 @@ app.use((err, _req, res, _next) => {
 const PORT = process.env.PORT || 5000;
 app.listen(PORT, () => {
   console.log(`Peer Tutoring server running on http://localhost:${PORT}`);
+});
+
+// 14. Get All Course Offerings (with Handling Faculty Name)
+app.get("/api/offerings", async (_req, res) => {
+  try {
+    const { rows } = await pool.query(
+      `SELECT
+         co.offering_id,
+         co.course_code,
+         co.course_name,
+         co.sem,
+         co.section,
+         co.handling_faculty_id,
+         f.name AS faculty_name
+       FROM course_offering co
+       LEFT JOIN faculty f ON co.handling_faculty_id = f.faculty_id
+       ORDER BY co.sem, co.section, co.course_code`
+    );
+    res.json(rows);
+  } catch (err) {
+    console.error("Fetch offerings error:", err);
+    res.status(500).json({ error: "Failed to load course offerings" });
+  }
 });

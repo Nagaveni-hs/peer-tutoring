@@ -224,7 +224,7 @@ export default function FacultyDashboard({ user }) {
 
             <div>
               <label style={{ display: "block", fontSize: "13px", marginBottom: "4px" }}>Tutor Cutoff (&ge; Marks)</label>
-              <input
+              <input  
                 type="number"
                 value={tutorCutoff}
                 onChange={(e) => setTutorCutoff(e.target.value)}
